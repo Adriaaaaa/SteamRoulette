@@ -6,10 +6,18 @@ import logging
 
 
 def main():
+    import os
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "steamroulette.log")
     logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
+        level=logging.DEBUG,
+        format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(log_path, encoding="utf-8"),
+        ],
     )
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("requests").setLevel(logging.WARNING)
 
     try:
         from gui import SteamRouletteApp

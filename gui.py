@@ -1,6 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import random
 import webbrowser
 import time
@@ -976,32 +977,93 @@ class SteamRouletteApp:
         self.tag_progress_bar["value"] = 0
         self.tag_progress_bar["maximum"] = len(unfetched)
 
-        def worker():
-            for i, game in enumerate(unfetched):
+        completed_count = [0]
+        lock = threading.Lock()
+        total = len(unfetched)
+
+        # Rate limiter global : max 1 requête toutes les 500 ms (2 req/s)
+        # _next_req_time = moment auquel la prochaine requête est autorisée
+        _next_req_time = [0.0]
+        _rate_lock = threading.Lock()
+        MIN_INTERVAL = 0.5
+
+        def _throttled_get(appid):
+            with _rate_lock:
+                now = time.monotonic()
+                wait = _next_req_time[0] - now
+                if wait > 0:
+                    time.sleep(wait)
+                # Réserve le prochain créneau avant de libérer le lock
+                _next_req_time[0] = time.monotonic() + MIN_INTERVAL
+            return self.api.get_app_details(appid)
+
+        def fetch_one(game):
+            appid = game["appid"]
+            name = game.get("name", f"appid:{appid}")
+            if self._cancel_fetch.is_set():
+                logger.debug(f"[fetch] annulé avant démarrage — {name}")
+                return
+            retries = 0
+            while retries < 3:
                 if self._cancel_fetch.is_set():
-                    break
+                    return
                 try:
-                    details = self.api.get_app_details(game["appid"])
+                    logger.debug(f"[fetch] début — {name} (appid={appid}, tentative={retries+1})")
+                    details = _throttled_get(appid)
                     if details:
                         game["genres"] = details["genres"]
                         game["categories"] = details["categories"]
                         game["short_description"] = details.get("short_description", "")
+                        logger.debug(f"[fetch] OK — {name} genres={details['genres']}")
+                    else:
+                        logger.debug(f"[fetch] pas de détails retournés — {name}")
                     game["tags_fetched"] = True
+                    break
                 except Exception as e:
-                    logger.warning(f"Tag fetch failed for {game.get('name')}: {e}")
-                    # On HTTP 429, wait longer
-                    if hasattr(e, "response") and getattr(e.response, "status_code", 0) == 429:
-                        time.sleep(10)
-                    game["tags_fetched"] = True
+                    status = getattr(getattr(e, 'response', None), 'status_code', None)
+                    logger.warning(f"[fetch] erreur {status} — {name}: {e}")
+                    if status == 429:
+                        retries += 1
+                        wait = 15 * retries  # 15s, 30s, 45s
+                        logger.info(f"[fetch] rate-limit 429, attente {wait}s avant retry — {name}")
+                        # Attente interruptible par le bouton Arrêter
+                        deadline = time.monotonic() + wait
+                        while time.monotonic() < deadline:
+                            if self._cancel_fetch.is_set():
+                                return
+                            time.sleep(0.5)
+                    else:
+                        game["tags_fetched"] = True
+                        break
+            # Si les 3 tentatives 429 sont épuisées : on laisse tags_fetched=False
+            # → le jeu sera relancé au prochain appui sur "Récupérer les tags"
+            if retries >= 3:
+                logger.warning(f"[fetch] abandon après 3 tentatives 429 — {name} (sera réessayé)")
 
-                self.root.after(0, lambda idx=i + 1, n=game.get("name", ""):
-                                self._update_tag_progress(idx, len(unfetched), n))
-
-                if (i + 1) % 10 == 0:
+            with lock:
+                completed_count[0] += 1
+                count = completed_count[0]
+                self.root.after(0, lambda c=count, n=name:
+                                self._update_tag_progress(c, total, n))
+                if count % 20 == 0:
+                    logger.info(f"[fetch] progression sauvegardée ({count}/{total})")
                     self.data_mgr.save_cache(self.cache)
 
-                time.sleep(1.5)
+        def worker():
+            logger.info(f"[fetch] démarrage — {total} jeux, throttle={MIN_INTERVAL}s (~{1/MIN_INTERVAL:.1f} req/s)")
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = {executor.submit(fetch_one, game): game for game in unfetched}
+                for future in as_completed(futures):
+                    if self._cancel_fetch.is_set():
+                        logger.info("[fetch] annulation demandée, arrêt du pool")
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        break
+                    try:
+                        future.result()
+                    except Exception as e:
+                        logger.error(f"[fetch] erreur inattendue dans le pool: {e}", exc_info=True)
 
+            logger.info(f"[fetch] terminé — {completed_count[0]}/{total} traités")
             self.data_mgr.save_cache(self.cache)
             self.root.after(0, self._on_tags_fetch_done)
 
