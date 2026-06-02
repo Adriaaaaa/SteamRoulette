@@ -67,6 +67,17 @@ class SteamAPI:
             return {"genres": genres, "categories": categories, "short_description": short_description}
         return None
 
+    def get_community_tags(self, appid):
+        """Fetch community tags from SteamSpy (sorted by vote count)."""
+        url = "https://steamspy.com/api.php"
+        params = {"request": "appdetails", "appid": str(appid)}
+        resp = self.session.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        tags = data.get("tags", {})
+        # Tri par nombre de votes, du plus populaire au moins populaire
+        return [tag for tag, _ in sorted(tags.items(), key=lambda x: x[1], reverse=True)]
+
     def resolve_vanity_url(self, vanity_name):
         """Resolve a Steam custom URL name to a Steam64 ID."""
         url = f"{self.BASE_URL}/ISteamUser/ResolveVanityURL/v1/"

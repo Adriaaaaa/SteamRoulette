@@ -85,20 +85,9 @@ class SteamRouletteApp:
         self.root.configure(bg=self.COLORS["bg"])
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
-        # Centre the window and adapt to screen size
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        # Leave room for the taskbar (≈ 40 px) and window decorations (≈ 30 px)
-        margin_y = 70
-        win_w = min(660, sw - 20)
-        win_h = min(760, sh - margin_y)
-        min_h = min(620, win_h)
-        self.root.geometry(f"{win_w}x{win_h}")
-        self.root.minsize(min(560, sw - 20), min_h)
-        x = max(0, (sw - win_w) // 2)
-        y = max(0, (sh - win_h - margin_y) // 2)
-        self.root.geometry(f"+{x}+{y}")
+        # Lancer en fenêtre maximisée
+        self.root.state("zoomed")
+        self.root.minsize(560, 620)
 
         # ---- Data layer ----
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -205,9 +194,10 @@ class SteamRouletteApp:
                                    style="Accent.TButton", command=self._spin_roulette)
         self.spin_btn.pack(fill="x", padx=15, pady=10, ipady=8)
 
-        # Game display
-        self.game_frame = ttk.Frame(tab)
-        self.game_frame.pack(fill="both", expand=True, padx=15, pady=5)
+        # Game display (scrollable so buttons are always reachable)
+        _scroll_frame = ScrollableFrame(tab)
+        _scroll_frame.pack(fill="both", expand=True, padx=15, pady=5)
+        self.game_frame = _scroll_frame.inner
 
         self.image_label = ttk.Label(self.game_frame, anchor="center")
         self.image_label.pack(pady=(10, 5))
@@ -378,7 +368,38 @@ class SteamRouletteApp:
         # Hidden by default — shown during tag fetch
 
         self._update_cache_status()
+
+        # --- Source des tags ---
+        tags_src = ttk.LabelFrame(tab, text="  Source des tags  ", padding=15)
+        tags_src.pack(fill="x", padx=15, pady=10)
+
+        ttk.Label(tags_src,
+                  text="Quel type de tags utiliser pour les filtres et l'affichage ?",
+                  font=("Segoe UI", 9),
+                  foreground=self.COLORS["text_dim"]).pack(anchor="w", pady=(0, 8))
+
+        self.tag_source_var = tk.StringVar(value=self.config.get("tag_source", "genres"))
+        ttk.Radiobutton(tags_src, text="Genres officiels Steam  (Action, RPG, Aventure…)",
+                        variable=self.tag_source_var, value="genres",
+                        command=self._save_tag_source).pack(anchor="w", pady=2)
+        ttk.Radiobutton(tags_src, text="Tags de la communauté  (Western, Isométrique, Roguelite…)",
+                        variable=self.tag_source_var, value="community",
+                        command=self._save_tag_source).pack(anchor="w", pady=2)
+        ttk.Label(tags_src,
+                  text="\u26a0  Changer la source nécessite de relancer « Récupérer les tags ».",
+                  font=("Segoe UI", 8),
+                  foreground=self.COLORS["orange"]).pack(anchor="w", pady=(6, 0))
+
         return tab
+
+    def _save_tag_source(self):
+        self.config["tag_source"] = self.tag_source_var.get()
+        self.data_mgr.save_config(self.config)
+        self.tag_vars.clear()
+        self._collect_all_tags()
+        self._rebuild_tag_checkboxes()
+        self._update_eligible_count()
+        self._update_cache_status()
 
     # =========================================================================
     # Roulette Logic
@@ -393,7 +414,7 @@ class SteamRouletteApp:
             if int(appid_str) in self.ignored_ids:
                 continue
             if active_tags:
-                game_tags = set(game.get("genres", []))
+                game_tags = set(game.get(self._tag_field(), []))
                 if not game_tags.intersection(active_tags):
                     continue
             eligible.append(game)
@@ -451,7 +472,7 @@ class SteamRouletteApp:
         # Tags as badges
         for w in self.tags_frame.winfo_children():
             w.destroy()
-        tags = game.get("genres", [])
+        tags = game.get(self._tag_field(), [])
         for tag in tags:
             lbl = tk.Label(self.tags_frame, text=f" {tag} ",
                            font=("Segoe UI", 8), bg=self.COLORS["bg2"],
@@ -568,7 +589,7 @@ class SteamRouletteApp:
         # Tags (may have been fetched)
         for w in self.tags_frame.winfo_children():
             w.destroy()
-        for tag in game.get("genres", []):
+        for tag in game.get(self._tag_field(), []):
             lbl = tk.Label(self.tags_frame, text=f" {tag} ",
                            font=("Segoe UI", 8), bg=self.COLORS["bg2"],
                            fg=self.COLORS["accent"], padx=4, pady=1)
@@ -623,10 +644,19 @@ class SteamRouletteApp:
     # Filters
     # =========================================================================
 
+    def _tag_field(self):
+        """Champ du cache à utiliser pour les tags selon le paramètre tag_source."""
+        return "community_tags" if self.config.get("tag_source") == "community" else "genres"
+
+    def _tag_fetched_field(self):
+        """Flag indiquant si les tags ont été récupérés pour la source courante."""
+        return "community_tags_fetched" if self.config.get("tag_source") == "community" else "tags_fetched"
+
     def _collect_all_tags(self):
         self.all_tags = set()
+        field = self._tag_field()
         for game in self.cache.get("games", {}).values():
-            for g in game.get("genres", []):
+            for g in game.get(field, []):
                 self.all_tags.add(g)
 
     def _rebuild_tag_checkboxes(self, filter_text=""):
@@ -639,8 +669,9 @@ class SteamRouletteApp:
         for tag in sorted_tags:
             if filter_text and filter_text.lower() not in tag.lower():
                 continue
+            field = self._tag_field()
             count = sum(1 for g in games.values()
-                        if tag in g.get("genres", []) and int(g["appid"]) not in self.ignored_ids)
+                        if tag in g.get(field, []) and int(g["appid"]) not in self.ignored_ids)
             if tag not in self.tag_vars:
                 var = tk.BooleanVar(value=False)
                 var.trace_add("write", lambda *_: self._on_tag_filter_changed())
@@ -964,8 +995,14 @@ class SteamRouletteApp:
             return
 
         games = self.cache.get("games", {})
-        unfetched = [g for g in games.values()
-                     if not g.get("tags_fetched") or not g.get("short_description")]
+        tag_source = self.config.get("tag_source", "genres")
+        fetched_flag = self._tag_fetched_field()
+        if tag_source == "community":
+            # Retente aussi les jeux dont le fetch a échoué (community_tags vide)
+            unfetched = [g for g in games.values() if not g.get("community_tags")]
+        else:
+            unfetched = [g for g in games.values()
+                         if not g.get(fetched_flag) or not g.get("short_description")]
         if not unfetched:
             self.cache_status_label.config(text="Tous les tags sont d\u00e9j\u00e0 \u00e0 jour.")
             return
@@ -995,6 +1032,8 @@ class SteamRouletteApp:
                     time.sleep(wait)
                 # Réserve le prochain créneau avant de libérer le lock
                 _next_req_time[0] = time.monotonic() + MIN_INTERVAL
+            if tag_source == "community":
+                return self.api.get_community_tags(appid)
             return self.api.get_app_details(appid)
 
         def fetch_one(game):
@@ -1009,15 +1048,19 @@ class SteamRouletteApp:
                     return
                 try:
                     logger.debug(f"[fetch] début — {name} (appid={appid}, tentative={retries+1})")
-                    details = _throttled_get(appid)
-                    if details:
-                        game["genres"] = details["genres"]
-                        game["categories"] = details["categories"]
-                        game["short_description"] = details.get("short_description", "")
-                        logger.debug(f"[fetch] OK — {name} genres={details['genres']}")
+                    result = _throttled_get(appid)
+                    if tag_source == "community":
+                        game["community_tags"] = result or []
+                        logger.debug(f"[fetch] OK — {name} tags={game['community_tags'][:3]}")
                     else:
-                        logger.debug(f"[fetch] pas de détails retournés — {name}")
-                    game["tags_fetched"] = True
+                        if result:
+                            game["genres"] = result["genres"]
+                            game["categories"] = result["categories"]
+                            game["short_description"] = result.get("short_description", "")
+                            logger.debug(f"[fetch] OK — {name} genres={result['genres']}")
+                        else:
+                            logger.debug(f"[fetch] pas de détails retournés — {name}")
+                    game[fetched_flag] = True
                     break
                 except Exception as e:
                     status = getattr(getattr(e, 'response', None), 'status_code', None)
@@ -1033,9 +1076,9 @@ class SteamRouletteApp:
                                 return
                             time.sleep(0.5)
                     else:
-                        game["tags_fetched"] = True
+                        game[fetched_flag] = True
                         break
-            # Si les 3 tentatives 429 sont épuisées : on laisse tags_fetched=False
+            # Si les 3 tentatives 429 sont épuisées : on laisse fetched_flag=False
             # → le jeu sera relancé au prochain appui sur "Récupérer les tags"
             if retries >= 3:
                 logger.warning(f"[fetch] abandon après 3 tentatives 429 — {name} (sera réessayé)")
@@ -1092,7 +1135,7 @@ class SteamRouletteApp:
     def _update_cache_status(self):
         games = self.cache.get("games", {})
         total = len(games)
-        with_tags = sum(1 for g in games.values() if g.get("tags_fetched"))
+        with_tags = sum(1 for g in games.values() if g.get(self._tag_fetched_field()))
         last = self.cache.get("last_updated", "Jamais")
         self.cache_status_label.config(
             text=f"{total} jeux en cache, {with_tags} avec tags \u2022 MaJ : {last}")
